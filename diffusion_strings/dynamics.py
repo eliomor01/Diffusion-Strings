@@ -18,9 +18,9 @@ def pure_string_sampling(
     b_function,
     n_timesteps,
     reparam_every=1,
+    *field_args,
     t_initial =0.0,
     t_final = 1.0,
-    *field_args,
     **field_kwargs,
 ):
     """Evolve a string under a vector field and periodically reparametrize it."""
@@ -48,59 +48,9 @@ def dynamic_string_method_T0_singular(
     **field_kwargs,
 ):
     """Prototype dynamic string update with score-driven convergence near selected times."""
-    string_act = string_latent.clone()
-    n_intermediate_phases = len(convergence_times)
-    convergence_times = torch.cat([convergence_times, torch.tensor([1.0], device=string_latent.device)], dim=0)
-    convergence_weights = normalize(convergence_weights, p=1, dim=0)*gamma_norm
-    
-    # Initial phase of pure b-transport
-    if convergence_times[0] > 0.0:
-        n_timesteps = int(n_timesteps_total * (convergence_times[0] - 0.0))
-        string_act = pure_string_sampling(
-            string_act,
-            b_function,
-            n_timesteps,
-            reparam_every,
-            t_initial=0.0,
-            t_final=convergence_times[0],
-            *field_args,
-            **field_kwargs,
-        )
-    
-    for n_phase in n_intermediate_phases:
-        
-        # Compute score-driven convergence at selected time
-        string_act = uniform_string_repametrize_rn(string_act, string_act.shape[0])
-        t_convergence = convergence_times[n_phase]
-        to_spend = convergence_weights[n_phase].clone()
-        while to_spend > max_algostep:
-            score = score_function(string_latent, t_convergence, *field_args, **field_kwargs)
-            step_size = max_algostep
-            string_latent = string_latent + step_size*score
-            to_spend = to_spend - step_size
-        score = score_function(string_latent, t_convergence, *field_args, **field_kwargs)
-        step_size = to_spend
-        string_latent = string_latent + step_size*score
-        
-        
-        n_timesteps = int(n_timesteps_total * (convergence_times[n_phase+1] - convergence_times[n_phase]))
-        # Evolve string under b until next convergence time
-        string_act = pure_string_sampling(
-            string_act,
-            b_function,
-            n_timesteps,
-            reparam_every,
-            t_initial=convergence_times[n_phase],
-            t_final=convergence_times[n_phase+1],
-            *field_args,
-            **field_kwargs,
-        )
-        
-        
-        
-    
-    
-    return uniform_string_repametrize_rn(string_act, string_act.shape[0])
+    raise NotImplementedError(
+        "dynamic_string_method_T0_singular is not implemented yet."
+    )
 
 def dynamic_string_method_T0_continuous(
     string_latent: torch.Tensor,
@@ -307,4 +257,3 @@ def dynamic_string_method_Tfinite_continuous(
         walkers = walkers + b_function(walkers.view(-1, *string_act.shape[1:]), ts[i], *field_args, **field_kwargs).view(walkers.shape)*dt
             
     return string_act
-

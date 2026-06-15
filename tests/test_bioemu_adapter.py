@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import nn
 
-from diffusion_strings.adapters.from_bioemu import _bioemu_pair_field, _to_flat_state
+from diffusion_strings.adapters.from_bioemu import (
+    _bioemu_pair_field,
+    _to_flat_state,
+    bioemu_cached_embedding_paths,
+    bioemu_vector_fields_from_model,
+    prepare_bioemu_embedding_cache,
+)
 
 
 @dataclass
@@ -142,3 +149,58 @@ def test_bioemu_state_shapes_must_be_compatible():
         assert "matching leading dimensions" in str(exc)
     else:
         raise AssertionError("expected incompatible shapes to raise ValueError")
+
+
+def test_bioemu_factory_refuses_uncached_embeddings(tmp_path):
+    try:
+        bioemu_vector_fields_from_model(
+            score_model=MockModel(),
+            sequence="GYDPETGTWG",
+            sdes={"pos": MockPosSDE(), "node_orientations": MockRotSDE()},
+            cache_embeds_dir=tmp_path,
+        )
+    except FileNotFoundError as exc:
+        assert "BioEmu embeddings are not cached" in str(exc)
+        assert "allow_embedding_generation=True" in str(exc)
+    else:
+        raise AssertionError("expected missing BioEmu embeddings to raise")
+
+
+def test_prepare_bioemu_embedding_cache_imports_explicit_files(tmp_path):
+    source_single = tmp_path / "single.npy"
+    source_pair = tmp_path / "pair.npy"
+    cache_dir = tmp_path / "cache"
+    np.save(source_single, np.zeros((10, 4), dtype=np.float32))
+    np.save(source_pair, np.zeros((10, 10, 8), dtype=np.float32))
+
+    single_path, pair_path = prepare_bioemu_embedding_cache(
+        "GYDPETGTWG",
+        cache_embeds_dir=cache_dir,
+        single_embeds_file=source_single,
+        pair_embeds_file=source_pair,
+    )
+
+    expected_single, expected_pair = bioemu_cached_embedding_paths(
+        "GYDPETGTWG",
+        cache_dir,
+    )
+    assert single_path == expected_single
+    assert pair_path == expected_pair
+    assert single_path.exists()
+    assert pair_path.exists()
+
+
+def test_prepare_bioemu_embedding_cache_requires_both_explicit_files(tmp_path):
+    source_single = tmp_path / "single.npy"
+    np.save(source_single, np.zeros((10, 4), dtype=np.float32))
+
+    try:
+        prepare_bioemu_embedding_cache(
+            "GYDPETGTWG",
+            cache_embeds_dir=tmp_path / "cache",
+            single_embeds_file=source_single,
+        )
+    except ValueError as exc:
+        assert "both single_embeds_file and pair_embeds_file" in str(exc)
+    else:
+        raise AssertionError("expected incomplete explicit embedding paths to raise")

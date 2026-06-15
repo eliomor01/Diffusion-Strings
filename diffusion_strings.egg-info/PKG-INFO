@@ -4,3 +4,11 @@ Version: 0.1.0
 Summary: Diffusion string method utilities.
 Requires-Python: >=3.10
 Requires-Dist: torch
+<<<<<<< ours
+=======
+Requires-Dist: tqdm
+Provides-Extra: test
+Requires-Dist: pytest>=8; extra == "test"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+>>>>>>> theirs

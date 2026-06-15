@@ -1,1 +1,11 @@
 torch
+<<<<<<< ours
+=======
+tqdm
+
+[dev]
+pytest>=8
+
+[test]
+pytest>=8
+>>>>>>> theirs

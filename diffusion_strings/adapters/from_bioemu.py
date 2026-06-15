@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
+import shutil
 from typing import Any
 
 import torch
@@ -10,6 +11,138 @@ from torch import nn
 
 Time = float | torch.Tensor
 BioEmuPairField = Callable[..., tuple[torch.Tensor, torch.Tensor]]
+
+
+def _parse_bioemu_sequence(sequence: str | Path) -> str:
+    """Parse a BioEmu sequence argument into a single-letter amino-acid string."""
+    from bioemu.seq_io import parse_sequence
+
+    return parse_sequence(sequence)
+
+
+def bioemu_cached_embedding_paths(
+    sequence: str | Path,
+    cache_embeds_dir: str | Path | None = None,
+    *,
+    single_embeds_file: str | Path | None = None,
+) -> tuple[Path, Path]:
+    """Return the canonical BioEmu cache paths for a sequence.
+
+    BioEmu names cached Evoformer embeddings from the sequence hash. When an
+    explicit ``single_embeds_file`` is provided and ``cache_embeds_dir`` is not,
+    its parent directory is used as the cache destination.
+    """
+    from bioemu.get_embeds import _get_default_embeds_dir, shahexencode
+
+    parsed_sequence = _parse_bioemu_sequence(sequence)
+    if cache_embeds_dir is None and single_embeds_file is not None:
+        cache_dir = Path(single_embeds_file).expanduser().resolve().parent
+    else:
+        cache_dir = Path(cache_embeds_dir or _get_default_embeds_dir()).expanduser()
+    seqsha = shahexencode(parsed_sequence)
+    return cache_dir / f"{seqsha}_single.npy", cache_dir / f"{seqsha}_pair.npy"
+
+
+def _copy_embedding_file(source: str | Path, destination: Path) -> None:
+    """Copy an embedding file into the canonical BioEmu cache location."""
+    source = Path(source).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(f"BioEmu embedding file does not exist: {source}")
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists() and source.resolve() == destination.resolve():
+        return
+    shutil.copy2(source, destination)
+
+
+def _validate_cached_embeddings(
+    sequence: str,
+    single_path: Path,
+    pair_path: Path,
+) -> None:
+    """Check that cached BioEmu embedding arrays have sequence-compatible shapes."""
+    import numpy as np
+
+    single = np.load(single_path, mmap_mode="r")
+    pair = np.load(pair_path, mmap_mode="r")
+    n_residues = len(sequence)
+
+    if single.ndim != 2 or single.shape[0] != n_residues:
+        raise ValueError(
+            "single BioEmu embeddings must have shape "
+            f"({n_residues}, n_features), got {single.shape}"
+        )
+    if pair.ndim != 3 or pair.shape[0] != n_residues or pair.shape[1] != n_residues:
+        raise ValueError(
+            "pair BioEmu embeddings must have shape "
+            f"({n_residues}, {n_residues}, n_features), got {pair.shape}"
+        )
+
+
+def prepare_bioemu_embedding_cache(
+    sequence: str | Path,
+    cache_embeds_dir: str | Path | None = None,
+    *,
+    single_embeds_file: str | Path | None = None,
+    pair_embeds_file: str | Path | None = None,
+    msa_file: str | Path | None = None,
+    msa_host_url: str | None = None,
+    allow_embedding_generation: bool = False,
+    validate: bool = True,
+) -> tuple[Path, Path]:
+    """Create or validate the BioEmu embedding cache needed for a sequence.
+
+    If ``single_embeds_file`` and ``pair_embeds_file`` are provided, they are
+    copied into BioEmu's canonical hash-based cache filenames. If the canonical
+    files already exist, they are reused. If embeddings are missing and
+    ``allow_embedding_generation`` is true, BioEmu is allowed to generate them.
+    """
+    parsed_sequence = _parse_bioemu_sequence(sequence)
+    single_path, pair_path = bioemu_cached_embedding_paths(
+        parsed_sequence,
+        cache_embeds_dir,
+        single_embeds_file=single_embeds_file,
+    )
+    single_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if (single_embeds_file is None) != (pair_embeds_file is None):
+        raise ValueError(
+            "Pass both single_embeds_file and pair_embeds_file, or neither."
+        )
+
+    if single_embeds_file is not None and pair_embeds_file is not None:
+        _copy_embedding_file(single_embeds_file, single_path)
+        _copy_embedding_file(pair_embeds_file, pair_path)
+
+    missing = [path for path in (single_path, pair_path) if not path.exists()]
+    if missing and allow_embedding_generation:
+        from bioemu.get_embeds import get_colabfold_embeds
+
+        generated_single, generated_pair = get_colabfold_embeds(
+            seq=parsed_sequence,
+            cache_embeds_dir=single_path.parent,
+            msa_file=msa_file,
+            msa_host_url=msa_host_url,
+        )
+        single_path = Path(generated_single)
+        pair_path = Path(generated_pair)
+        missing = [path for path in (single_path, pair_path) if not path.exists()]
+
+    if missing:
+        missing_text = "\n".join(f"  {path}" for path in missing)
+        raise FileNotFoundError(
+            "BioEmu embeddings are not cached. Provide single_embeds_file and "
+            "pair_embeds_file, precompute the files in cache_embeds_dir, or set "
+            "allow_embedding_generation=True in an environment where BioEmu's "
+            "AlphaFold/ColabFold embedding path is stable.\n\n"
+            "Missing files:\n"
+            f"{missing_text}"
+        )
+
+    if validate:
+        _validate_cached_embeddings(parsed_sequence, single_path, pair_path)
+
+    return single_path, pair_path
 
 
 def _get_field(batch: Any, name: str) -> torch.Tensor:
@@ -233,19 +366,31 @@ def _build_single_sequence_batch(
     *,
     sequence: str | Path,
     cache_embeds_dir: str | Path | None,
+    single_embeds_file: str | Path | None,
+    pair_embeds_file: str | Path | None,
     msa_file: str | Path | None,
     msa_host_url: str | None,
     device: torch.device | str | None,
+    allow_embedding_generation: bool,
 ) -> Any:
     """Build one BioEmu context graph; callbacks repeat it for any batch size."""
+    parsed_sequence = _parse_bioemu_sequence(sequence)
+    single_path, _ = prepare_bioemu_embedding_cache(
+        parsed_sequence,
+        cache_embeds_dir=cache_embeds_dir,
+        single_embeds_file=single_embeds_file,
+        pair_embeds_file=pair_embeds_file,
+        msa_file=msa_file,
+        msa_host_url=msa_host_url,
+        allow_embedding_generation=allow_embedding_generation,
+    )
+
     from bioemu.sample import get_context_chemgraph
-    from bioemu.seq_io import parse_sequence
     from torch_geometric.data.batch import Batch
 
-    parsed_sequence = parse_sequence(sequence)
     context = get_context_chemgraph(
         sequence=parsed_sequence,
-        cache_embeds_dir=cache_embeds_dir,
+        cache_embeds_dir=single_path.parent,
         msa_file=msa_file,
         msa_host_url=msa_host_url,
     )
@@ -262,11 +407,14 @@ def bioemu_vector_fields_from_model(
     sdes: Mapping[str, Any] | None = None,
     model_config_path: str | Path | None = None,
     cache_embeds_dir: str | Path | None = None,
+    single_embeds_file: str | Path | None = None,
+    pair_embeds_file: str | Path | None = None,
     cache_so3_dir: str | Path | None = None,
     msa_file: str | Path | None = None,
     msa_host_url: str | None = None,
     marginal_concentration_factor: float = 1.0,
     device: torch.device | str | None = None,
+    allow_embedding_generation: bool = False,
 ) -> tuple[BioEmuPairField, BioEmuPairField]:
     """Expose paired stochastic-interpolant callbacks from a loaded BioEmu model.
 
@@ -283,6 +431,12 @@ def bioemu_vector_fields_from_model(
 
     Pass ``sdes`` directly when they were loaded with the model. If ``sdes`` is
     omitted, ``model_config_path`` is required to load the matching BioEmu SDEs.
+    Pass ``single_embeds_file`` and ``pair_embeds_file`` to import existing
+    embedding arrays into BioEmu's cache. By default, missing sequence
+    embeddings raise ``FileNotFoundError`` instead of letting BioEmu generate
+    them in-process; set ``allow_embedding_generation=True`` only in
+    environments where BioEmu's AlphaFold/ColabFold embedding path is known to
+    be stable.
     """
     if sdes is None:
         from bioemu.model_utils import load_sdes
@@ -307,9 +461,12 @@ def bioemu_vector_fields_from_model(
     batch = _build_single_sequence_batch(
         sequence=sequence,
         cache_embeds_dir=cache_embeds_dir,
+        single_embeds_file=single_embeds_file,
+        pair_embeds_file=pair_embeds_file,
         msa_file=msa_file,
         msa_host_url=msa_host_url,
         device=device,
+        allow_embedding_generation=allow_embedding_generation,
     )
 
     field_kwargs = {

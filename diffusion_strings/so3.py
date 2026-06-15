@@ -1,26 +1,24 @@
 import torch
 from torch.nn.functional import normalize
 
-def rotvec_to_rotmat (rotvec):
-    """Convert rotation vectors in axis-angle form to rotation matrices."""
-    theta = torch.linalg.norm(rotvec, dim=-1)
-    x, y, z = rotvec.unbind(dim=-1)
+
+def _skew_from_vector(vector):
+    """Build skew-symmetric matrices from vectors with final dimension 3."""
+    x, y, z = vector.unbind(dim=-1)
     zeros = torch.zeros_like(x)
-    rotvec_generator = torch.stack(
+    return torch.stack(
         [
             zeros, -z, y,
             z, zeros, -x,
             -y, x, zeros,
         ],
         dim=-1,
-    ).reshape(*rotvec.shape[:-1], 3, 3)
-    safe_theta = torch.where(theta == 0, torch.ones_like(theta), theta)
-    generator = rotvec_generator / safe_theta[..., None, None]
-    return generator_to_rotmat(theta, generator)
+    ).reshape(*vector.shape[:-1], 3, 3)
 
-def rotmat_to_theta (rotmat):
-    """Return the rotation angle of each rotation matrix."""
-    vee = torch.stack(
+
+def _vee_from_rotmat(rotmat):
+    """Return twice the axial vector of the skew part of a rotation matrix."""
+    return torch.stack(
         [
             rotmat[..., 2, 1] - rotmat[..., 1, 2],
             rotmat[..., 0, 2] - rotmat[..., 2, 0],
@@ -28,12 +26,30 @@ def rotmat_to_theta (rotmat):
         ],
         dim=-1,
     )
-    sin_theta = 0.5 * torch.linalg.norm(vee, dim=-1)
+
+
+def _trace_cos_theta(rotmat):
+    """Return cos(theta) inferred from the trace of a rotation matrix."""
     trace = torch.diagonal(rotmat, dim1=-2, dim2=-1).sum(dim=-1)
-    cos_theta = torch.clamp((trace - 1) / 2, -1, 1)
-    return torch.atan2(sin_theta, cos_theta)
-    
-def rotmat_to_rotvec (rotmat):
+    return torch.clamp((trace - 1) / 2, -1, 1)
+
+
+def rotvec_to_rotmat(rotvec):
+    """Convert rotation vectors in axis-angle form to rotation matrices."""
+    theta = torch.linalg.norm(rotvec, dim=-1)
+    safe_theta = torch.where(theta == 0, torch.ones_like(theta), theta)
+    generator = _skew_from_vector(rotvec) / safe_theta[..., None, None]
+    return generator_to_rotmat(theta, generator)
+
+
+def rotmat_to_theta(rotmat):
+    """Return the rotation angle of each rotation matrix."""
+    vee = _vee_from_rotmat(rotmat)
+    sin_theta = 0.5 * torch.linalg.norm(vee, dim=-1)
+    return torch.atan2(sin_theta, _trace_cos_theta(rotmat))
+
+
+def rotmat_to_rotvec(rotmat):
     """Convert rotation matrices to axis-angle rotation vectors."""
     generator, theta = rotmat_to_generator(rotmat)
     axis = torch.stack(
@@ -46,28 +62,9 @@ def rotmat_to_rotvec (rotmat):
     )
     return theta[..., None] * axis
 
-def rotmat_to_generator (rotmat):
-    """Return the unit skew generator and angle for each rotation matrix."""
-    skew_part = 0.5 * (rotmat - rotmat.transpose(-1, -2))
-    vee = torch.stack(
-        [
-            rotmat[..., 2, 1] - rotmat[..., 1, 2],
-            rotmat[..., 0, 2] - rotmat[..., 2, 0],
-            rotmat[..., 1, 0] - rotmat[..., 0, 1],
-        ],
-        dim=-1,
-    )
-    sin_theta = 0.5 * torch.linalg.norm(vee, dim=-1)
-    trace = torch.diagonal(rotmat, dim1=-2, dim2=-1).sum(dim=-1)
-    cos_theta = torch.clamp((trace - 1) / 2, -1, 1)
-    theta = torch.atan2(sin_theta, cos_theta)
 
-    small = theta < 1e-6
-    near_pi = torch.abs(torch.pi - theta) < 1e-4
-    safe_sin_theta = torch.where(small | near_pi, torch.ones_like(sin_theta), sin_theta)
-    generator = skew_part / safe_sin_theta[..., None, None]
-    generator = torch.where(small[..., None, None], torch.zeros_like(generator), generator)
-
+def _near_pi_axis(rotmat, vee):
+    """Estimate a stable rotation axis for rotations close to pi."""
     diag = torch.diagonal(rotmat, dim1=-2, dim2=-1)
     eps = torch.finfo(rotmat.dtype).eps
 
@@ -94,22 +91,28 @@ def rotmat_to_generator (rotmat):
     axis = normalize(axis, dim=-1)
 
     sign = torch.where(torch.sum(axis * vee, dim=-1, keepdim=True) < 0, -1, 1)
-    axis = axis * sign
-    x, y, z = axis.unbind(dim=-1)
-    zeros = torch.zeros_like(x)
-    pi_generator = torch.stack(
-        [
-            zeros, -z, y,
-            z, zeros, -x,
-            -y, x, zeros,
-        ],
-        dim=-1,
-    ).reshape(*rotmat.shape[:-2], 3, 3)
+    return axis * sign
 
+
+def rotmat_to_generator(rotmat):
+    """Return the unit skew generator and angle for each rotation matrix."""
+    skew_part = 0.5 * (rotmat - rotmat.transpose(-1, -2))
+    vee = _vee_from_rotmat(rotmat)
+    sin_theta = 0.5 * torch.linalg.norm(vee, dim=-1)
+    theta = torch.atan2(sin_theta, _trace_cos_theta(rotmat))
+
+    small = theta < 1e-6
+    near_pi = torch.abs(torch.pi - theta) < 1e-4
+    safe_sin_theta = torch.where(small | near_pi, torch.ones_like(sin_theta), sin_theta)
+    generator = skew_part / safe_sin_theta[..., None, None]
+    generator = torch.where(small[..., None, None], torch.zeros_like(generator), generator)
+
+    pi_generator = _skew_from_vector(_near_pi_axis(rotmat, vee))
     generator = torch.where(near_pi[..., None, None], pi_generator, generator)
     return generator, theta
 
-def generator_to_rotmat (theta, generator):
+
+def generator_to_rotmat(theta, generator):
     """Exponentiate skew generators scaled by angles into rotation matrices."""
     if torch.is_tensor(theta):
         theta = theta.to(dtype=generator.dtype, device=generator.device)
@@ -130,4 +133,8 @@ def generator_to_rotmat (theta, generator):
     )
 
     eye = torch.eye(3, dtype=generator.dtype, device=generator.device)
-    return eye + sin_theta[..., None, None] * generator + one_minus_cos[..., None, None] * torch.matmul(generator, generator)
+    return (
+        eye
+        + sin_theta[..., None, None] * generator
+        + one_minus_cos[..., None, None] * torch.matmul(generator, generator)
+    )

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import numpy as np
-import torch
-from torch import nn
+import pytest
 
-from diffusion_strings.adapters.from_bioemu import (
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
+
+from torch import nn  # noqa: E402
+
+from diffusion_strings.adapters.from_bioemu import (  # noqa: E402
     _bioemu_pair_field,
     _to_flat_state,
     bioemu_cached_embedding_paths,
@@ -152,6 +155,7 @@ def test_bioemu_state_shapes_must_be_compatible():
 
 
 def test_bioemu_factory_refuses_uncached_embeddings(tmp_path):
+    pytest.importorskip("bioemu")
     try:
         bioemu_vector_fields_from_model(
             score_model=MockModel(),
@@ -167,6 +171,7 @@ def test_bioemu_factory_refuses_uncached_embeddings(tmp_path):
 
 
 def test_prepare_bioemu_embedding_cache_imports_explicit_files(tmp_path):
+    pytest.importorskip("bioemu")
     source_single = tmp_path / "single.npy"
     source_pair = tmp_path / "pair.npy"
     cache_dir = tmp_path / "cache"
@@ -191,6 +196,7 @@ def test_prepare_bioemu_embedding_cache_imports_explicit_files(tmp_path):
 
 
 def test_prepare_bioemu_embedding_cache_requires_both_explicit_files(tmp_path):
+    pytest.importorskip("bioemu")
     source_single = tmp_path / "single.npy"
     np.save(source_single, np.zeros((10, 4), dtype=np.float32))
 

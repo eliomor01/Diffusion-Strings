@@ -21,7 +21,7 @@ pytest -k reparametrize                  # by name pattern
 
 `pyproject.toml` sets `testpaths=["tests"]` and `pythonpath=["."]`, so `pytest` works from the repo root with no extra flags. The `diffusion-strings` env has `bioemu` installed, so adapter tests run there; `bioemu-gpu` is a separate env that also has both packages.
 
-Tests never load real BioEmu *weights*, but `tests/test_bioemu_adapter.py` is split: the field-evaluation tests drive the adapter with a `MockBatch` dataclass mimicking the ChemGraph/`Batch` interface (`.to`, `.replace`, `num_graphs`) and need only torch, while the three cache tests (`test_bioemu_factory_refuses_uncached_embeddings`, `test_prepare_bioemu_embedding_cache_*`) call `prepare_bioemu_embedding_cache` / `bioemu_vector_fields_from_model` for real and therefore **import `bioemu` at runtime**. Unlike every other test module, that file has no `pytest.importorskip` guard, so a torch-only env gets three hard `ModuleNotFoundError` failures; it passes here only because `bioemu` is installed in the env. Prefer the mock path when adding tests — the suite must stay fast and CPU-only.
+Tests never load real BioEmu *weights*, but `tests/test_bioemu_adapter.py` is split: the field-evaluation tests drive the adapter with a `MockBatch` dataclass mimicking the ChemGraph/`Batch` interface (`.to`, `.replace`, `num_graphs`) and need only torch, while the three cache tests (`test_bioemu_factory_refuses_uncached_embeddings`, `test_prepare_bioemu_embedding_cache_*`) call `prepare_bioemu_embedding_cache` / `bioemu_vector_fields_from_model` for real and therefore **import `bioemu` at runtime**. Those three carry a per-test `pytest.importorskip("bioemu")` so a torch-only env skips them instead of erroring. Prefer the mock path when adding tests — the suite must stay fast and CPU-only.
 
 ## Non-obvious constraints
 
@@ -52,6 +52,8 @@ Adapters live in `diffusion_strings/adapters/` and are the *only* place that kno
 Both are built with `functools.partial` over a shared implementation, so **`b` and `score` each evaluate the underlying model exactly once per call**. External imports (`bioemu`, `torch_geometric`, `numpy`) are deliberately done *inside* functions so the package imports without those deps installed.
 
 Dynamics functions take the fields as arguments and forward `*field_args, **field_kwargs` down to every call site — that's how per-call context (e.g. a BioEmu `batch=`, a SiT class label `y=`) is threaded through without the dynamics knowing anything about it.
+
+**`reparam_every` sits before `*field_args` in both `pure_string_sampling` signatures, so it occupies a positional slot.** Internal call sites must pass it *positionally* (`..., n_timesteps, 1, *field_args, ...`). Writing `reparam_every=1` next to an unpacked `*field_args` raises `TypeError: got multiple values for argument 'reparam_every'` as soon as `field_args` is non-empty — Python binds unpacked args to positional slots regardless of textual order, so the error is invisible in the no-extra-args tests. The same trap applies to any call that names required parameters as keywords while unpacking `*field_args`.
 
 ### Two mirrored dynamics stacks
 

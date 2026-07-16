@@ -114,7 +114,7 @@ def voronoi_cell_conserved(walkers, principal):
     """Check if each walker is in the same Voronoi cell as the principal string."""
     assert walkers.shape[1:] == principal.shape, "Walkers and principal string must have the same shape."
     n_walkers, n_pts = walkers.shape[:2]
-    metric_dims = range(2, walkers.ndim)
+    metric_dims = tuple(range(2, walkers.ndim))
     exp_principal = principal.view(1, *principal.shape).expand(n_walkers, *principal.shape)
     dist_to_principal = torch.norm(walkers - exp_principal, dim=metric_dims)
     is_inside = torch.ones((n_walkers, n_pts), dtype=torch.bool, device=walkers.device)
@@ -194,10 +194,10 @@ def dynamic_string_method_Tfinite_singular(
             string_act,
             b_function,
             n_timesteps,
-            reparam_every=1,
+            1,
+            *field_args,
             t_initial=0.0,
             t_final=convergence_times[0],
-            *field_args,
             **field_kwargs,
         )
     
@@ -207,15 +207,15 @@ def dynamic_string_method_Tfinite_singular(
         walkers = string_act.clone().unsqueeze(0).expand(n_walkers, *string_act.shape)
 
         string_act, walkers = static_string_method_Tfinite(
-            string_principal=string_act,
-            string_walkers=walkers,
-            score_function=score_function,
-            t=convergence_times[n_phase],
-            T=T,
-            n_voronoi_cycles=n_voronoi_cycles,
-            n_steps_per_cycle=n_steps_per_cycle,
-            step_size=main_step_size * convergence_weights[n_phase],
-            update_coefficient=update_coefficient,
+            string_act,
+            walkers,
+            score_function,
+            convergence_times[n_phase],
+            T,
+            n_voronoi_cycles,
+            n_steps_per_cycle,
+            main_step_size * convergence_weights[n_phase],
+            update_coefficient,
             *field_args,
             **field_kwargs,
         )
@@ -228,28 +228,30 @@ def dynamic_string_method_Tfinite_singular(
             string_act,
             b_function,
             n_timesteps,
-            reparam_every=1,
+            1,
+            *field_args,
             t_initial=convergence_times[n_phase],
             t_final=convergence_times[n_phase+1],
-            *field_args,
             **field_kwargs,
         )
 
-    if walkers is None or n_timesteps == 0:
-        return string_act, walkers
+    if walkers is not None and n_timesteps > 0:
+        flat_walkers = walkers.reshape(-1, *string_act.shape[1:])
+        tsf = torch.linspace(
+            convergence_times[n_intermediate_phases - 1],
+            1.0,
+            n_timesteps + 1,
+            device=string_latent.device,
+        )
+        dt = tsf[1] - tsf[0]
+        for i in range(n_timesteps):
+            flat_walkers = (
+                flat_walkers
+                + b_function(flat_walkers, tsf[i], *field_args, **field_kwargs) * dt
+            )
+        walkers = flat_walkers.reshape(n_walkers, *string_act.shape)
 
-    walkers = walkers.view(-1, *string_act.shape[1:])
-    tsf = torch.linspace(
-        convergence_times[n_intermediate_phases - 1],
-        1.0,
-        n_timesteps + 1,
-        device=string_latent.device,
-    )
-    dt = tsf[1] - tsf[0]
-    for i in range(n_timesteps):
-        walkers = walkers + b_function(walkers, tsf[i], *field_args, **field_kwargs) * dt
-
-    return string_act, walkers.view(n_walkers, *string_act.shape)
+    return string_act, walkers
 
 
 
@@ -288,11 +290,11 @@ def dynamic_string_method_Tfinite_continuous(
     for i in range(starting_algo_index, n_timesteps):
         for step_size in _schedule_to_steps(purified_schedule[i], max_algostep):
             score = score_function(
-                walkers.view(-1, *string_act.shape[1:]),
+                walkers.reshape(-1, *string_act.shape[1:]),
                 ts[i],
                 *field_args,
                 **field_kwargs,
-            ).view(walkers.shape)
+            ).reshape(walkers.shape)
             tmp = (
                 walkers
                 + step_size * score
@@ -300,7 +302,7 @@ def dynamic_string_method_Tfinite_continuous(
             )
             keep = voronoi_cell_conserved(tmp, string_act)
             walkers = torch.where(
-                keep.view(*walkers.shape[:2], *[1] * (string_act.ndim - 1)),
+                keep.reshape(*walkers.shape[:2], *[1] * (string_act.ndim - 1)),
                 tmp,
                 walkers,
             )
@@ -312,9 +314,9 @@ def dynamic_string_method_Tfinite_continuous(
 
         string_act = string_act + b_function(string_act, ts[i], *field_args, **field_kwargs) * dt
         string_act = uniform_string_repametrize_rn(string_act, string_act.shape[0])
-        flat_walkers = walkers.view(-1, *string_act.shape[1:])
+        flat_walkers = walkers.reshape(-1, *string_act.shape[1:])
         walkers = walkers + b_function(
             flat_walkers, ts[i], *field_args, **field_kwargs
-        ).view(walkers.shape) * dt
+        ).reshape(walkers.shape) * dt
 
     return string_act

@@ -63,6 +63,12 @@ def _reparametrize(
     if keep_centered:
         translations = _center_translations(translations)
     if align_index is not None:
+        if translations.ndim < 3:
+            raise ValueError(
+                "align_index requires a chain dimension: translations must have "
+                f"shape (T, N, 3), got {tuple(translations.shape)}. A single body "
+                "per image has no internal shape to align."
+            )
         return reparametrize_kabsh_se3(
             translations,
             rotations,
@@ -534,7 +540,7 @@ def dynamic_string_method_Tfinite_singular(
             rotations,
             b_function,
             n_timesteps,
-            reparam_every=1,
+            1,
             *field_args,
             t_initial=0.0,
             t_final=convergence_times[0],
@@ -586,7 +592,7 @@ def dynamic_string_method_Tfinite_singular(
             rotations,
             b_function,
             n_timesteps,
-            reparam_every=1,
+            1,
             *field_args,
             t_initial=convergence_times[n_phase],
             t_final=convergence_times[n_phase + 1],

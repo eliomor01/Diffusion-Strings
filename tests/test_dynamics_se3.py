@@ -62,6 +62,66 @@ def test_pure_string_sampling_reparametrizes_se3_string():
     assert torch.allclose(torch.matmul(new_r, new_r.transpose(-1, -2)), rotations)
 
 
+def test_pure_string_sampling_rejects_align_index_without_a_chain_dimension():
+    # A 2-D translation string is one body per image, so it has no internal
+    # shape for Kabsch to align. That must be reported as a usage error rather
+    # than surfacing as a shape mismatch from inside the reparametrization.
+    translations = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=torch.float64
+    )
+    rotations = _identity_rotations((3,))
+
+    def field(translations, rotations, t):
+        return torch.zeros_like(translations), torch.zeros_like(translations)
+
+    with pytest.raises(ValueError, match="align_index"):
+        pure_string_sampling(
+            translations, rotations, field, 1, reparam_every=1, align_index=0
+        )
+
+
+def test_dynamic_string_method_tfinite_singular_forwards_extra_field_arguments_se3():
+    # field_args must reach the field callables. Unpacking them at a call site
+    # that also names reparam_every= binds them to that slot instead.
+    translations = torch.zeros((3, 2, 3), dtype=torch.float64)
+    translations[:, 0, 0] = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
+    translations[:, 1, 0] = torch.tensor([0.0, 0.5, 1.0], dtype=torch.float64)
+    translations[:, 1, 1] = 1.0
+    rotations = _identity_rotations((3, 2))
+
+    def field(translations, rotations, t, label, scale=1.0):
+        return (
+            torch.full_like(translations, label * scale),
+            torch.zeros_like(translations),
+        )
+
+    def score(translations, rotations, t, label, scale=1.0):
+        return torch.zeros_like(translations), torch.zeros_like(translations)
+
+    new_t, new_r, walker_t, walker_r = dynamic_string_method_Tfinite_singular(
+        translations,
+        rotations,
+        field,
+        score,
+        0.0,
+        4,
+        torch.tensor([0.5], dtype=torch.float64),
+        torch.tensor([1.0], dtype=torch.float64),
+        2,
+        1,
+        1,
+        0.1,
+        0.5,
+        2.0,
+        scale=0.5,
+    )
+
+    assert new_t.shape == translations.shape
+    assert walker_t.shape == (2, *translations.shape)
+    assert torch.isfinite(new_t).all()
+    assert torch.isfinite(walker_t).all()
+
+
 def test_se3_string_method_optional_defaults():
     methods = (
         pure_string_sampling,

@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import normalize
 
 from .reparametrization import (
-    reparaametrize_kabsh_se3,
+    reparametrize_kabsh_se3,
     uniform_string_repametrize_se3,
 )
 from .so3 import rotmat_to_rotvec, rotvec_to_rotmat
@@ -63,7 +63,7 @@ def _reparametrize(
     if keep_centered:
         translations = _center_translations(translations)
     if align_index is not None:
-        return reparaametrize_kabsh_se3(
+        return reparametrize_kabsh_se3(
             translations,
             rotations,
             n_new=n_pts,

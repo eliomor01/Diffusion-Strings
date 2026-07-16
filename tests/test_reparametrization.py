@@ -5,14 +5,14 @@ torch = pytest.importorskip("torch")
 from diffusion_strings.reparametrization import (  # noqa: E402
     _merge_close_points,
     _segment_lengths,
-    reparaametrize_kabsh_se3,
+    reparametrize_kabsh_se3,
     rotvec_to_rotmat,
     uniform_string_repametrize_rn_linear,
     uniform_string_repametrize_rn_cubic,
     uniform_string_repametrize_se3_linear,
     uniform_string_repametrize_so3_linear,
 )
-from diffusion_strings.so3 import rotmat_to_theta  # noqa: E402
+from diffusion_strings.so3 import rotmat_to_rotvec, rotmat_to_theta  # noqa: E402
 
 
 def test_uniform_string_reparametrize_rn_line_segment():
@@ -134,7 +134,7 @@ def test_uniform_string_reparametrize_se3_preserves_merged_boundary_endpoints():
     assert torch.equal(new_r[-1], rotations[-1])
 
 
-def test_reparaametrize_kabsh_se3_restores_original_endpoints():
+def test_reparametrize_kabsh_se3_restores_original_endpoints():
     reference_t = torch.tensor(
         [
             [0.0, 0.0, 0.0],
@@ -180,7 +180,7 @@ def test_reparaametrize_kabsh_se3_restores_original_endpoints():
         ),
     )
 
-    new_t, new_r = reparaametrize_kabsh_se3(translations, rotations, n_new=9, index=0)
+    new_t, new_r = reparametrize_kabsh_se3(translations, rotations, n_new=9, index=0)
 
     assert torch.allclose(new_t[0], translations[0], atol=1e-10)
     assert torch.allclose(new_t[-1], translations[-1], atol=1e-10)
@@ -188,7 +188,7 @@ def test_reparaametrize_kabsh_se3_restores_original_endpoints():
     assert torch.allclose(new_r[-1], rotations[-1], atol=1e-10)
 
 
-def test_reparaametrize_kabsh_se3_preserves_rigid_protein_geometry():
+def test_reparametrize_kabsh_se3_preserves_rigid_protein_geometry():
     reference_t = torch.tensor(
         [
             [0.0, 0.0, 0.0],
@@ -220,7 +220,7 @@ def test_reparaametrize_kabsh_se3_preserves_rigid_protein_geometry():
         ),
     )
 
-    new_t, _ = reparaametrize_kabsh_se3(translations, rotations, n_new=11, index=0)
+    new_t, _ = reparametrize_kabsh_se3(translations, rotations, n_new=11, index=0)
     reference_distances = torch.cdist(reference_t, reference_t)
 
     assert torch.allclose(
@@ -408,3 +408,78 @@ def test_merge_close_points_validates_segment_length_count():
 
     with pytest.raises(AssertionError):
         _merge_close_points(string, wrong_seglenghts, merge_tol=1.0)
+
+
+def test_uniform_string_reparametrize_se3_rotates_each_residue_by_its_own_angle():
+    # Two residues turning at different rates: residue 0 by 0.1 rad/step about x,
+    # residue 1 by 0.8 rad/step about y. Translations advance uniformly, so
+    # reparametrizing an already-uniform string back to 3 points is a no-op and
+    # every residue must keep its own rotation angle.
+    steps = torch.arange(3, dtype=torch.float64)
+    rotvecs = torch.zeros((3, 2, 3), dtype=torch.float64)
+    rotvecs[:, 0, 0] = 0.1 * steps
+    rotvecs[:, 1, 1] = 0.8 * steps
+    rotations = rotvec_to_rotmat(rotvecs)
+    translations = torch.zeros((3, 2, 3), dtype=torch.float64)
+    translations[:, 0, 0] = steps
+    translations[:, 1, 1] = steps
+
+    _, new_r = uniform_string_repametrize_se3_linear(translations, rotations, n_new=3)
+
+    expected_middle = torch.tensor(
+        [[0.1, 0.0, 0.0], [0.0, 0.8, 0.0]], dtype=torch.float64
+    )
+    assert torch.allclose(rotmat_to_rotvec(new_r)[1], expected_middle, atol=1e-10)
+
+
+def test_uniform_string_reparametrize_so3_merge_keeps_rotations_orthogonal():
+    # Segments of 0.5 and 1.5 rad (total 2.0) with merge_tol=0.5 put the first two
+    # images in one merge group. Averaging their rotation matrices elementwise
+    # leaves SO(3); the merge must happen in a rotation-safe space instead.
+    yaw = torch.tensor([0.0, 0.5, 2.0], dtype=torch.float64)
+    rotvec = torch.stack([torch.zeros_like(yaw), torch.zeros_like(yaw), yaw], dim=-1)
+    rotations = rotvec_to_rotmat(rotvec)
+
+    new_r = uniform_string_repametrize_so3_linear(rotations, n_new=5, merge_tol=0.5)
+
+    identity = torch.eye(3, dtype=torch.float64).expand_as(new_r)
+    assert torch.allclose(torch.matmul(new_r, new_r.transpose(-1, -2)), identity, atol=1e-10)
+    assert torch.allclose(torch.det(new_r), torch.ones(5, dtype=torch.float64), atol=1e-10)
+
+
+def test_reparametrize_kabsh_se3_drives_pose_from_the_shape_parametrization():
+    # A "breathing" protein: the internal shape scales linearly (uniform in the
+    # shape metric) while the global pose tumbles non-uniformly. Kabsch alignment
+    # of a scaled shape recovers exactly Rg[k].T @ Rg[0], so the aligned string is
+    # uniform by construction and a shape-driven reparametrization to the same
+    # point count must be the identity. Resampling the pose on its own arc length
+    # instead redistributes it and moves the images.
+    n_images, n_res = 5, 4
+    shape = torch.tensor(
+        [[1.0, 0.0, 0.0], [0.0, 1.3, 0.0], [-0.7, 0.0, 0.9], [0.0, -0.6, -1.1]],
+        dtype=torch.float64,
+    )
+    shape = shape - shape.mean(dim=0, keepdim=True)
+    scales = 1.0 + 0.1 * torch.arange(n_images, dtype=torch.float64)
+
+    # Non-uniform global tumbling and drift.
+    pose_progress = torch.tensor([0.0, 0.62, 0.80, 0.91, 1.0], dtype=torch.float64)
+    global_rot = rotvec_to_rotmat(
+        torch.stack(
+            [pose_progress * 1.7, pose_progress * 0.4, pose_progress * 2.3], dim=-1
+        )
+    )
+    global_trans = torch.stack(
+        [pose_progress * 3.0, pose_progress * -2.0, pose_progress * 1.0], dim=-1
+    )
+
+    translations = (
+        torch.matmul(scales.view(-1, 1, 1) * shape.unsqueeze(0), global_rot)
+        + global_trans.unsqueeze(-2)
+    )
+    rotations = torch.eye(3, dtype=torch.float64).expand(n_images, n_res, 3, 3).clone()
+
+    new_t, new_r = reparametrize_kabsh_se3(translations, rotations, n_new=n_images, index=0)
+
+    assert torch.allclose(new_t, translations, atol=1e-8)
+    assert torch.allclose(new_r, rotations, atol=1e-8)
